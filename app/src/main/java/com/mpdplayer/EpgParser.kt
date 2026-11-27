@@ -189,7 +189,7 @@ object EpgParser {
                 XmlPullParser.START_TAG -> {
                     currentTag = tagName
                     if (tagName == "channel") {
-                        val id = parser.getAttributeValue(null, "id") ?: ""
+                        val id = (parser.getAttributeValue(null, "id") ?: "").trim()
                         currentChannel = EpgChannelMap(id, mutableListOf())
                     } else if (tagName == "programme") {
                         val ch = parser.getAttributeValue(null, "channel") ?: ""
@@ -233,9 +233,6 @@ object EpgParser {
         val now = System.currentTimeMillis() / 1000
         Log.d("EpgParser", "Building EPG Map. Programs: ${programsRaw.size}, Channels: ${channelMap.size}")
 
-        // Normalization helper: lowercase, remove non-alphanumeric
-        fun normalize(s: String) = s.lowercase().replace(Regex("[^a-z0-9]"), "").trim()
-
         for ((epgId, progs) in byChannel) {
             val programs = progs.mapNotNull { raw ->
                 val startTs = parseXmltvTime(raw.start) ?: return@mapNotNull null
@@ -256,10 +253,14 @@ object EpgParser {
             val key = epgId.lowercase().trim()
             result[key] = data
             
-            // 2. Map normalized version of the epgId
-            val normId = normalize(key)
+            // 2. Map normalized and canonical versions of the epgId
+            val normId = EpgKey.normalized(key)
             if (normId.isNotEmpty() && result[normId] == null) {
                 result[normId] = data
+            }
+            val canonicalId = EpgKey.canonical(key)
+            if (canonicalId.isNotEmpty() && canonicalId != normId && result[canonicalId] == null) {
+                result[canonicalId] = data
             }
             
             // 3. EXTRA: If XML ID is like "ts840", also map "840"
@@ -275,13 +276,14 @@ object EpgParser {
                     if (result[clean] == null) result[clean] = data
                     
                     // Normalized version (e.g., "abchd" from "ABC HD")
-                    val normName = normalize(clean)
+                    val normName = EpgKey.normalized(clean)
                     if (normName.isNotEmpty() && normName != clean && result[normName] == null) {
                         result[normName] = data
                     }
                     
-                    // Fuzzy match (ignore HD/SD and special chars)
-                    val fuzzy = normName.replace("hd", "").replace("sd", "").replace("india", "")
+                    // Fuzzy match (ignore HD/SD and special chars) - same canonical
+                    // key that EpgManager uses to look channels up.
+                    val fuzzy = EpgKey.canonical(clean)
                     if (fuzzy.isNotEmpty() && fuzzy.length > 2 && fuzzy != normName && result[fuzzy] == null) {
                         result[fuzzy] = data
                     }

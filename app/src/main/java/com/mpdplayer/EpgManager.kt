@@ -3,12 +3,13 @@ package com.mpdplayer
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.util.concurrent.CopyOnWriteArrayList
 
 object EpgManager {
     // Stores: EPG_URL -> (Channel_Key -> EpgData)
     private val epgSourceData = mutableMapOf<String, Map<String, EpgData>>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val listeners = mutableListOf<() -> Unit>()
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     // Map: PlaylistName -> List of EPG URLs from that playlist
     private val playlistToEpgUrls = mutableMapOf<String, Set<String>>()
@@ -28,54 +29,60 @@ object EpgManager {
         }
     }
 
+    /** Lookup keys in priority order, built with the same normalization as EpgParser. */
+    private fun lookupKeys(tvgId: String, name: String): List<String> {
+        val keys = LinkedHashSet<String>()
+        val id = tvgId.trim().lowercase()
+        if (id.isNotBlank()) {
+            keys.add(id)
+            keys.add(EpgKey.normalized(id))
+            keys.add(EpgKey.canonical(id))
+        }
+        val nameLower = name.trim().lowercase()
+        if (nameLower.isNotBlank()) {
+            keys.add(nameLower)
+            keys.add(EpgKey.normalized(nameLower))
+            keys.add(EpgKey.canonical(nameLower))
+            // Legacy clean form, for EPG caches written by older app versions.
+            val legacyClean = nameLower.replace("hd", "").replace("sd", "").replace("india", "").trim()
+            if (legacyClean.length > 2) keys.add(legacyClean)
+        }
+        return keys.toList()
+    }
+
     fun getEpgForChannel(channel: Channel, preferredPlaylistName: String? = null): EpgData? {
-        val nameLower = channel.name.lowercase().trim()
-        val cleanName = nameLower.replace("hd", "").replace("sd", "").replace("india", "").trim()
-        val normName = Channel.normalizedName(nameLower)
-        
+        val keys = lookupKeys(channel.tvgId, channel.name)
+        if (keys.isEmpty()) return null
+
         synchronized(epgSourceData) {
             val preferredUrls = if (preferredPlaylistName != null) {
                 playlistToEpgUrls[preferredPlaylistName] ?: emptySet()
             } else emptySet()
 
             preferredUrls.forEach { url ->
-                epgSourceData[url]?.let { dataMap ->
-                    findInMap(dataMap, nameLower, cleanName, normName)?.let { return it }
-                }
+                epgSourceData[url]?.let { findInMap(it, keys)?.let { data -> return data } }
             }
 
             epgSourceData.forEach { (url, dataMap) ->
                 if (url !in preferredUrls) {
-                    findInMap(dataMap, nameLower, cleanName, normName)?.let { return it }
+                    findInMap(dataMap, keys)?.let { return it }
                 }
             }
-            
             return null
         }
     }
 
-    private fun findInMap(dataMap: Map<String, EpgData>, nameLower: String, cleanName: String, normName: String): EpgData? {
-        dataMap[nameLower]?.let { return it }
-        if (cleanName.length > 2) {
-            dataMap[cleanName]?.let { return it }
-        }
-        if (normName.isNotEmpty() && normName != nameLower && normName != cleanName) {
-            dataMap[normName]?.let { return it }
-        }
+    private fun findInMap(dataMap: Map<String, EpgData>, keys: List<String>): EpgData? {
+        keys.forEach { key -> dataMap[key]?.let { return it } }
         return null
     }
 
     // Legacy support
     fun getEpgForChannel(tvgId: String, channelName: String): EpgData? {
-        val id = tvgId.trim().lowercase()
-        val name = channelName.lowercase().trim()
-        val clean = name.replace("hd", "").replace("sd", "").trim()
-        
+        val keys = lookupKeys(tvgId, channelName)
         synchronized(epgSourceData) {
             epgSourceData.values.forEach { dataMap ->
-                dataMap[id]?.let { return it }
-                dataMap[name]?.let { return it }
-                dataMap[clean]?.let { return it }
+                findInMap(dataMap, keys)?.let { return it }
             }
         }
         return null

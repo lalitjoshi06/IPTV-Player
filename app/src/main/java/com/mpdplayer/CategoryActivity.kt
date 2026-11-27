@@ -50,11 +50,19 @@ class CategoryActivity : AppCompatActivity() {
         categoryTitle.text = categoryName
         epgUrls = intent.getStringArrayExtra("epgUrls") ?: emptyArray()
 
-        val json = intent.getStringExtra("channelsJson") ?: ""
-        if (json.isNotEmpty()) {
-            val type = object : TypeToken<List<Channel>>() {}.type
-            channels.addAll(Gson().fromJson(json, type))
+        // Legacy callers may still pass the channel list as JSON. Prefer the
+        // in-process registry (no Binder size limit) and guard malformed JSON.
+        val json = intent.getStringExtra("channelsJson").orEmpty()
+        if (json.isNotBlank()) {
+            try {
+                val type = object : TypeToken<List<Channel>>() {}.type
+                channels.addAll(Gson().fromJson<List<Channel>>(json, type))
+            } catch (e: Exception) {
+                channels.clear()
+            }
         }
+        if (channels.isEmpty()) channels.addAll(ChannelStore.all())
+        ChannelStore.update(channels)
 
         channelList.layoutManager = LinearLayoutManager(this)
         channelList.adapter = adapter
@@ -75,55 +83,33 @@ class CategoryActivity : AppCompatActivity() {
         EpgManager.removeListener(epgUpdateListener)
     }
 
-    private fun getFavorites(): MutableList<String> {
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        val json = prefs.getString("favorites_list", "[]")
-        return Gson().fromJson(json, object : TypeToken<MutableList<String>>() {}.type)
-    }
+    private fun getFavorites(): MutableList<String> = Favorites.get(this)
 
-    private fun saveFavorites(list: List<String>) {
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("favorites_list", Gson().toJson(list)).apply()
-    }
+    private fun saveFavorites(list: List<String>) = Favorites.save(this, list)
 
     private fun toggleFavorite(channel: Channel) {
-        val favorites = getFavorites()
-        val key = Channel.favoriteKey(channel)
-        val oldKey = channel.tvgId.ifBlank { channel.name }
-        
-        val wasFav = favorites.contains(key) || (oldKey != key && favorites.contains(oldKey))
-        
-        if (wasFav) {
-            favorites.remove(key)
-            if (oldKey != key) favorites.remove(oldKey)
-        } else {
-            favorites.add(0, key)
-        }
-        saveFavorites(favorites)
-        
-        // Instantly insert/remove from list so user sees the result without waiting
+        val wasFavorite = Favorites.contains(this, channel)
+        val isFavorite = Favorites.toggle(this, channel)
+
+        // Instantly insert/remove from list so user sees the result without waiting.
+        // Compare by identity: equal data-class instances may be different channels.
         if (categoryName == "FAVORITES") {
-            val idx = channels.indexOf(channel)
-            if (wasFav) {
-                if (idx >= 0) {
-                    channels.removeAt(idx)
-                    adapter.notifyItemRemoved(idx)
-                }
-            } else {
-                if (idx < 0) {
-                    channels.add(0, channel)
-                    adapter.notifyItemInserted(0)
-                }
+            val idx = channels.indexOfFirst { it === channel }
+            if (wasFavorite && !isFavorite && idx >= 0) {
+                channels.removeAt(idx)
+                adapter.notifyItemRemoved(idx)
+            } else if (!wasFavorite && isFavorite && idx < 0) {
+                channels.add(0, channel)
+                adapter.notifyItemInserted(0)
             }
         }
-        // Just refresh this channel's star icon — no notifyDataSetChanged on entire list
-        val myIdx = channels.indexOf(channel)
+        // Just refresh this channel's star icon - no notifyDataSetChanged on entire list
+        val myIdx = channels.indexOfFirst { it === channel }
         if (myIdx >= 0) {
             val holder = channelList.findViewHolderForAdapterPosition(myIdx) as? ChannelAdapter.ViewHolder
-            if (holder != null) {
-                val isFavNow = getFavorites().contains(key)
-                holder.btnFav.setImageResource(if (isFavNow) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off)
-            }
+            holder?.btnFav?.setImageResource(
+                if (isFavorite) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off
+            )
         }
     }
 
@@ -169,7 +155,7 @@ class CategoryActivity : AppCompatActivity() {
         @UnstableApi
         override fun onBindViewHolder(holder: ViewHolder, position: Int) {
             val ch = channels[position]
-            val isFav = getFavorites().contains(Channel.favoriteKey(ch))
+            val isFav = Favorites.contains(this@CategoryActivity, ch)
             holder.name.text = ch.name
             holder.group.text = ch.group
             holder.number.text = ch.tvgId
@@ -226,8 +212,8 @@ class CategoryActivity : AppCompatActivity() {
                 intent.putExtra("drmType", ch.drmType)
                 intent.putExtra("channelTvgId", ch.tvgId)
                 intent.putExtra("epgUrls", epgUrls)
-                intent.putExtra("currentIndex", position)
-                intent.putExtra("channelsJson", Gson().toJson(channels))
+                // Channel list is shared via ChannelStore instead of a large Intent extra.
+                ChannelStore.update(channels)
                 intent.putExtra("categoryName", categoryName)
                 startActivity(intent)
             }

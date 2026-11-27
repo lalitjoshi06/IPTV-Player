@@ -56,12 +56,18 @@ class SettingsActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnRefreshAll).setOnClickListener {
             prefs.edit()
-                .remove("cached_channels_json")
+                .remove("cached_channels_json") // legacy preference key, kept for cleanup
                 .remove("cached_epg_urls")
+                .remove("cached_epg_playlist_map")
                 .putBoolean("force_refresh", true)
                 .apply()
             val cacheDir = cacheDir
+            File(cacheDir, MainActivity.CHANNELS_CACHE_FILE).delete()
+            File(cacheDir, "m3u_cache").deleteRecursively()
             cacheDir.listFiles()?.filter { it.name.startsWith("epg_cache_") || it.name.startsWith("epg_parsed_") }?.forEach { it.delete() }
+            MainActivity.sChannelsJson = null
+            MainActivity.sAllChannelsList = null
+            EpgManager.clearAll()
             Toast.makeText(this, "Refreshing all playlists...", Toast.LENGTH_SHORT).show()
             finish()
         }

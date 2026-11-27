@@ -101,38 +101,18 @@ class TvBrowseFragment : BrowseSupportFragment() {
         }
     }
 
-    private fun getFavoritesList(): MutableList<String> {
-        val prefs = requireContext().getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        val json = prefs.getString("favorites_list", "[]") ?: "[]"
-        return try {
-            Gson().fromJson(json, object : TypeToken<MutableList<String>>() {}.type)
-        } catch (e: Exception) {
-            mutableListOf()
-        }
-    }
+    private fun getFavoritesList(): MutableList<String> = Favorites.get(requireContext())
 
-    private fun saveFavoritesList(list: List<String>) {
-        val prefs = requireContext().getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("favorites_list", Gson().toJson(list)).apply()
-    }
+    private fun saveFavoritesList(list: List<String>) = Favorites.save(requireContext(), list)
 
     fun toggleFavoriteForSelected() {
         val channel = selectedChannel ?: return
-        val favorites = getFavoritesList()
-        val key = Channel.favoriteKey(channel)
-        val oldKey = channel.tvgId.ifBlank { channel.name }
-        
-        val wasFav = favorites.contains(key) || (oldKey != key && favorites.contains(oldKey))
-        
-        if (wasFav) {
-            favorites.remove(key)
-            if (oldKey != key) favorites.remove(oldKey)
-            Toast.makeText(requireContext(), "Removed from Favorites", Toast.LENGTH_SHORT).show()
-        } else {
-            favorites.add(key)
-            Toast.makeText(requireContext(), "Added to Favorites", Toast.LENGTH_SHORT).show()
-        }
-        saveFavoritesList(favorites)
+        val isFavorite = Favorites.toggle(requireContext(), channel)
+        Toast.makeText(
+            requireContext(),
+            if (isFavorite) "Added to Favorites" else "Removed from Favorites",
+            Toast.LENGTH_SHORT
+        ).show()
         setupAdapter()
     }
 
@@ -158,7 +138,8 @@ class TvBrowseFragment : BrowseSupportFragment() {
         if (allChannels.isNotEmpty()) {
             setOnItemViewClickedListener { _, item, _, _ ->
                 if (item is Channel) {
-                    val isFavorite = getFavoritesList().contains(Channel.favoriteKey(item))
+                    val isFavorite = Favorites.contains(requireContext(), item)
+                    ChannelStore.update(allChannels)
                     startActivity(Intent(requireContext(), PlayerActivity::class.java).apply {
                         putExtra("channelName", item.name)
                         putExtra("mpdUrl", item.mpdUrl)
@@ -167,7 +148,6 @@ class TvBrowseFragment : BrowseSupportFragment() {
                         putExtra("channelTvgId", item.tvgId)
                         putExtra("epgUrls", epgUrls.toTypedArray())
                         putExtra("categoryName", if (isFavorite) "FAVORITES" else item.group)
-                        putExtra("channelsJson", Gson().toJson(allChannels))
                     })
                 }
             }

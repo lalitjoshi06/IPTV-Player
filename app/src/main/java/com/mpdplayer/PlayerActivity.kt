@@ -251,20 +251,40 @@ class PlayerActivity : AppCompatActivity() {
         currentDrmType = intent.getStringExtra("drmType") ?: ""
         currentTvgId = intent.getStringExtra("channelTvgId") ?: ""
         
-        val json = intent.getStringExtra("channelsJson") ?: ""
-        if (json.isNotEmpty()) {
-            allChannels = MainActivity.gson.fromJson(json, object : TypeToken<List<Channel>>() {}.type)
-            currentCategory = intent.getStringExtra("categoryName") ?: ""
-            if (currentCategory.isNotEmpty()) filterChannelsByCategory(currentCategory) else currentCategoryChannels = allChannels
-            // Resolve the played channel by its actual URL first (robust against
-            // blank tvgId/name matches that would otherwise snap index to 0).
-            currentIndex = currentCategoryChannels.indexOfFirst { it.mpdUrl == currentMpdUrl }
-            if (currentIndex < 0) currentIndex = currentCategoryChannels.indexOfFirst { ch ->
-                (currentTvgId.isNotBlank() && ch.tvgId == currentTvgId) ||
-                (currentName.isNotBlank() && ch.name == currentName)
+        // Legacy callers may pass channels as JSON; prefer the in-process store
+        // and never let malformed JSON crash the player.
+        val json = intent.getStringExtra("channelsJson").orEmpty()
+        if (json.isNotBlank()) {
+            allChannels = try {
+                MainActivity.gson.fromJson<List<Channel>>(json, object : TypeToken<List<Channel>>() {}.type)
+                    ?: emptyList()
+            } catch (e: Exception) {
+                Log.e("PlayerActivity", "Invalid channelsJson extra", e)
+                emptyList()
             }
-            if (currentIndex < 0) currentIndex = 0
-            if (currentIndex in currentCategoryChannels.indices) currentChannel = currentCategoryChannels[currentIndex]
+        }
+        if (allChannels.isEmpty()) allChannels = ChannelStore.all()
+
+        currentCategory = intent.getStringExtra("categoryName") ?: ""
+        if (currentCategory.isNotEmpty()) filterChannelsByCategory(currentCategory) else currentCategoryChannels = allChannels
+
+        // Resolve strictly: falling back to index 0 previously showed a different
+        // channel name/EPG/favorite than the stream actually being played.
+        currentIndex = if (currentMpdUrl.isNotBlank()) {
+            currentCategoryChannels.indexOfFirst { it.mpdUrl == currentMpdUrl }
+        } else -1
+        if (currentIndex < 0 && currentTvgId.isNotBlank()) {
+            currentIndex = currentCategoryChannels.indexOfFirst { it.tvgId == currentTvgId }
+        }
+        if (currentIndex < 0 && currentName.isNotBlank()) {
+            currentIndex = currentCategoryChannels.indexOfFirst { it.name == currentName }
+        }
+        if (currentIndex >= 0) {
+            currentChannel = currentCategoryChannels[currentIndex]
+        } else {
+            // Bare URL launch (or a channel filtered out of this category): keep
+            // the URL and let the store supply metadata without changing the stream.
+            currentChannel = ChannelStore.find(currentMpdUrl, currentTvgId, currentName)
         }
         sideCategoryTitle.text = currentCategory
     }
@@ -272,10 +292,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun filterChannelsByCategory(category: String) {
         currentCategory = category
         currentCategoryChannels = if (category == "FAVORITES") {
-            val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-            val json = prefs.getString("favorites_list", "[]")
-            val favs: List<String> = MainActivity.gson.fromJson(json, object : TypeToken<List<String>>() {}.type)
-            Channel.resolveFavorites(favs, allChannels)
+            Channel.resolveFavorites(Favorites.get(this), allChannels)
         } else if (category.equals("OTHERS", true) || category.equals("OTHER", true)) {
             // Channels with a blank group are shown under the "OTHERS" pseudo-category.
             val others = allChannels.filter { it.group.isBlank() }
@@ -307,6 +324,10 @@ class PlayerActivity : AppCompatActivity() {
         val channel = currentChannel ?: return
         val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
         prefs.edit().putString("pref_source_${Channel.favoriteKey(channel)}", url).apply()
+    }
+
+    private fun showSafeToast(message: String, duration: Int) {
+        if (!isFinishing && !isDestroyed) Toast.makeText(this, message, duration).show()
     }
 
     private fun startClock() {
@@ -481,19 +502,24 @@ class PlayerActivity : AppCompatActivity() {
                     if (shouldRetryFirst && !retriedCurrentSource) {
                         retriedCurrentSource = true
                         val msg = if (isDrmError) "DRM error. Retrying…" else "Playback error. Retrying…"
-                        Toast.makeText(this@PlayerActivity, msg, Toast.LENGTH_SHORT).show()
+                        showSafeToast(msg, Toast.LENGTH_SHORT)
                         playChannel(currentMpdUrl, currentLicenseUrl, currentDrmType)
                     } else {
                         retriedCurrentSource = false
-                        val sourceCount = (channel?.sources?.size ?: 1).coerceAtLeast(1)
-                        currentSourceIndex = (currentSourceIndex + 1) % sourceCount
-                        val nextSource = channel!!.sources[currentSourceIndex]
-                        Toast.makeText(this@PlayerActivity, "Source failed. Switching…", Toast.LENGTH_SHORT).show()
-                        playChannel(nextSource.url, nextSource.licenseUrl, nextSource.drmType)
+                        val sources = channel?.sources.orEmpty()
+                        if (sources.size > 1) {
+                            currentSourceIndex = (currentSourceIndex + 1) % sources.size
+                            val nextSource = sources[currentSourceIndex]
+                            showSafeToast("Source failed. Switching…", Toast.LENGTH_SHORT)
+                            playChannel(nextSource.url, nextSource.licenseUrl, nextSource.drmType)
+                        } else {
+                            // No alternate source, and this source was already retried.
+                            showSafeToast("Playback failed", Toast.LENGTH_LONG)
+                        }
                     }
                 }, backoff)
             } else {
-                runOnUiThread { Toast.makeText(this@PlayerActivity, "Playback failed", Toast.LENGTH_LONG).show() }
+                runOnUiThread { showSafeToast("Playback failed", Toast.LENGTH_LONG) }
             }
         }
     }
@@ -799,7 +825,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun updateInfoBarUI() {
         infoChannelName.text = currentName
-        infoChannelNumber.text = (currentIndex + 1).toString()
+        infoChannelNumber.text = if (currentIndex >= 0) (currentIndex + 1).toString() else "-"
         
         val logoUrl = currentChannel?.logoUrl ?: ""
         if (logoUrl.isNotBlank()) {
@@ -832,15 +858,23 @@ class PlayerActivity : AppCompatActivity() {
             infoNextProgram.text = ""
         }
         
-        val favorites = getFavoritesList()
-        val key = if (channel != null) Channel.favoriteKey(channel) else Channel.favoriteKey(currentTvgId, currentName, "")
-        val oldKey = currentTvgId.ifBlank { currentName }
-        val isFav = favorites.contains(key) || (oldKey != key && favorites.contains(oldKey))
-        
+        val isFav = if (channel != null) {
+            Favorites.contains(this, channel)
+        } else {
+            Favorites.get(this).let { keys ->
+                val key = Channel.favoriteKey(currentTvgId, currentName, "")
+                val legacy = currentTvgId.ifBlank { currentName }
+                keys.contains(key) || (legacy != key && keys.contains(legacy))
+            }
+        }
         infoBtnFav.setImageResource(if (isFav) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off)
         
-        currentChannel?.let { 
-            btnSource.visibility = if (it.sources.size > 1) View.VISIBLE else View.GONE 
+        // Reset defaults first: a previous multi-source channel may have left
+        // these controls visible when the next channel has no channel metadata.
+        btnSource.visibility = View.GONE
+        infoSourceName.visibility = View.GONE
+        currentChannel?.let {
+            btnSource.visibility = if (it.sources.size > 1) View.VISIBLE else View.GONE
             if (currentSourceIndex < it.sources.size) {
                 infoSourceName.text = "SOURCE: ${it.sources[currentSourceIndex].playlistName}"
                 infoSourceName.visibility = View.VISIBLE
@@ -1035,29 +1069,11 @@ class PlayerActivity : AppCompatActivity() {
         rvSideCategories.post { rvSideCategories.requestFocus() }
     }
 
-    private fun getFavoritesList(): MutableList<String> {
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        val json = prefs.getString("favorites_list", "[]")
-        return try { MainActivity.gson.fromJson(json, object : TypeToken<MutableList<String>>() {}.type) } catch (e: Exception) { mutableListOf() }
-    }
+    private fun getFavoritesList(): MutableList<String> = Favorites.get(this)
 
     private fun toggleCurrentFavorite() {
         val channel = currentChannel ?: return
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        val favorites = getFavoritesList()
-        val key = Channel.favoriteKey(channel)
-        val oldKey = channel.tvgId.ifBlank { channel.name }
-        
-        val wasFav = favorites.contains(key) || (oldKey != key && favorites.contains(oldKey))
-        
-        if (wasFav) {
-            favorites.remove(key)
-            if (oldKey != key) favorites.remove(oldKey)
-        } else {
-            favorites.add(key)
-        }
-
-        prefs.edit().putString("favorites_list", MainActivity.gson.toJson(favorites)).apply()
+        Favorites.toggle(this, channel)
         updateInfoBarUI()
         
         // Reset auto-hide timer so user can see the updated star icon

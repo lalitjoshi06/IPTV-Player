@@ -161,6 +161,7 @@ class MainActivity : AppCompatActivity() {
                     
                     mainHandler.post {
                         synchronized(allChannels) { allChannels.clear(); allChannels.addAll(filteredChannels) }
+                        ChannelStore.update(allChannels)
                         lastChannelFingerprint = channelsFingerprint(allChannels)
                         EpgManager.setPlaylistEpgMap(epgMap)
                         epgUrls.clear()
@@ -208,6 +209,7 @@ class MainActivity : AppCompatActivity() {
                 allChannels.clear()
                 allChannels.addAll(filteredChannels)
             }
+            ChannelStore.update(allChannels)
 
             val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
             val epgMapJson = prefs.getString("cached_epg_playlist_map", "{}")
@@ -227,10 +229,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateCategoriesSync() {
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
         migrateFavoritesIfNeeded()
-        val favJson = prefs.getString("favorites_list", "[]")
-        val favorites: List<String> = gson.fromJson(favJson, object : TypeToken<List<String>>() {}.type)
+        val favorites: List<String> = Favorites.get(this)
         
         if (allChannels.isEmpty()) {
             emptyState.visibility = View.VISIBLE
@@ -296,10 +296,8 @@ class MainActivity : AppCompatActivity() {
         // Wrapper to perform grouping in background after network refresh
         Thread {
             if (isFinishing) return@Thread
-            val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
             migrateFavoritesIfNeeded()
-            val favJson = prefs.getString("favorites_list", "[]")
-            val favorites: List<String> = gson.fromJson(favJson, object : TypeToken<List<String>>() {}.type)
+            val favorites: List<String> = Favorites.get(this)
             
             val snapshot = synchronized(allChannels) { allChannels.toList() }
             if (snapshot.isEmpty()) {
@@ -530,6 +528,7 @@ class MainActivity : AppCompatActivity() {
                         allChannels.clear()
                         allChannels.addAll(finalChannels)
                     }
+                    ChannelStore.update(allChannels)
                     lastChannelFingerprint = newFingerprint
                     epgUrls.clear()
                     epgUrls.addAll(tempEpgUrls)
@@ -722,8 +721,7 @@ class MainActivity : AppCompatActivity() {
         val item = displayedChannels.removeAt(fromIndex)
         displayedChannels.add(toIndex, item)
         val newFavOrder = displayedChannels.map { Channel.favoriteKey(it) }
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("favorites_list", gson.toJson(newFavOrder)).apply()
+        Favorites.save(this, newFavOrder)
         
         val favIdx = categories.indexOfFirst { it.name == "FAVORITES" }
         if (favIdx >= 0) {
@@ -743,23 +741,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFavorite(channel: Channel) {
-        val prefs = getSharedPreferences("mpd_player_prefs", Context.MODE_PRIVATE)
-        val json = prefs.getString("favorites_list", "[]")
-        val favorites: MutableList<String> = try {
-            gson.fromJson(json, object : TypeToken<MutableList<String>>() {}.type)
-        } catch (e: Exception) {
-            mutableListOf()
-        }
-        
-        val key = Channel.favoriteKey(channel)
-        if (favorites.contains(key)) {
-            favorites.remove(key)
-            Toast.makeText(this, "Removed: ${channel.name}", Toast.LENGTH_SHORT).show()
-        } else {
-            favorites.add(key)
+        val isFavorite = Favorites.toggle(this, channel)
+        if (isFavorite) {
             Toast.makeText(this, "Added to Favorites: ${channel.name}", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Removed: ${channel.name}", Toast.LENGTH_SHORT).show()
         }
-        prefs.edit().putString("favorites_list", gson.toJson(favorites)).apply()
         
         val savedChannelPos = rvChannels.focusedChild?.let { rvChannels.getChildAdapterPosition(it) } ?: -1
         
@@ -898,7 +885,9 @@ class MainActivity : AppCompatActivity() {
                     categories[selectedCategoryIndex].name
                 } else ""
                 intent.putExtra("categoryName", categoryName)
-                intent.putExtra("channelsJson", gson.toJson(displayedChannels))
+                // Channels are shared in-process via ChannelStore; serializing the
+                // whole list into the Intent can exceed the Binder transaction limit.
+                ChannelStore.update(allChannels)
                 intent.putExtra("epgUrls", epgUrls.toTypedArray())
                 startActivity(intent)
             }
