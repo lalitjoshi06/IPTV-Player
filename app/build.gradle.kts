@@ -61,8 +61,8 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
     implementation("androidx.leanback:leanback:1.2.0")
     implementation("androidx.leanback:leanback-preference:1.2.0")
-    implementation("com.github.bumptech.glide:glide:5.0.9")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.github.bumptech.glide:glide:5.0.10")
+    implementation("com.squareup.okhttp3:okhttp:4.12.1")
     implementation("com.google.code.gson:gson:2.14.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 }
